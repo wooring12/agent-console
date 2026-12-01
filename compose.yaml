@@ -1,0 +1,32 @@
+# Agent Console: LiteLLM 수집 데이터(요청 로그) 조회 포털
+# 실행: cd ~/projects/agent-console && docker compose up -d --build
+# 접속: https://<PUBLIC_HOST>/console/ (web-hub 패스키 관문 뒤) · 이 PC http://127.0.0.1:4520/
+# DB: 공용 Postgres(shared-postgres, 127.0.0.1:5432, litellm DB) — console_app 계정(LiteLLM 테이블 읽기 전용 + console 스키마 소유)
+name: agent-console
+
+services:
+  console:
+    build: .
+    image: agent-console:local
+    restart: unless-stopped
+    network_mode: host        # 127.0.0.1:4520 수신, 공용 DB 5432·LiteLLM 4001 접근
+    env_file:
+      - .env                  # DATABASE_URL, LITELLM_ADMIN_KEY, ADMIN_USERS
+      - ${HOME}/.config/agent-console/auth.env   # CONSOLE_API_TOKEN (600)
+    read_only: true
+    tmpfs:
+      - /tmp
+    # ACP 세션 기록: acpx 세션 파일(0600, 호스트 사용자 소유)을 읽기 전용으로만 연결 → uid 1000 권한으로 실행
+    user: "1000:1000"
+    volumes:
+      - ${HOME}/.acpx/sessions:/acpx/sessions:ro
+      - ${HOME}/.acpx/callers:/acpx/callers:ro      # acpx 감싸기(~/.config/ai/bin/acpx)가 남긴 부른 쪽 기록
+      - ${CLAUDE_PROJECTS_DIR:-${HOME}/.claude/projects}:/claude/projects:ro   # Claude Code 부모·하위 에이전트(subagents) 기록
+      - ${HERMES_STATE_DB:-${HOME}/.hermes/state.db}:/hermes/state.db:ro   # Hermes 비동기 위임(async_delegations) 기록
+    mem_limit: 512m
+    healthcheck:              # DB 연결·색인 주기 확인(/api/health, 이상이면 503). 상태 표시용이며 자동 재시작은 하지 않음
+      test: ["CMD", "/usr/local/bin/agent-console", "-healthcheck"]
+      interval: 30s
+      timeout: 10s
+      retries: 3
+      start_period: 120s

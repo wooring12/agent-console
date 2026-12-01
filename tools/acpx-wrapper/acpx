@@ -1,0 +1,241 @@
+#!/usr/bin/env python3
+"""acpx 감싸기: 누가 acpx를 불렀는지(사람·에이전트·스크립트) 기록한 뒤 진짜 acpx를 실행한다.
+
+- 기록 위치: ~/.acpx/callers/YYYY-MM-DD.jsonl (한 줄 = acpx 실행 1회)
+- 부른 쪽 판정 순서: ① 에이전트가 남긴 환경 변수(AI_AGENT·CLAUDE_CODE_SESSION_ID 등)
+  ② 부모 프로세스 사슬에서 가장 가까운 에이전트 프로그램 ③ 단말(tty)이면 사람(SSH면 접속 주소 포함) ④ 그 밖은 스크립트
+- 실행이 끝나면 이번 실행으로 바뀐 세션 파일의 record_id·last_request_id를 같은 줄에 붙여
+  콘솔이 턴과 정확히 이을 수 있게 한다.
+- 진짜 acpx: ACPX_REAL 환경 변수 또는 npm 전역 설치 경로의 dist/cli.js
+- 기록 실패는 무시하고 acpx 실행 결과(종료 코드·입출력)는 그대로 돌려준다.
+"""
+import getpass, json, os, re, signal, socket, subprocess, sys, threading, time, uuid
+from datetime import datetime, timezone
+from pathlib import Path
+
+HOME = Path.home()
+SESS = HOME / ".acpx" / "sessions"
+CALLERS = HOME / ".acpx" / "callers"
+AGENTS = [("claude", "claude-code"), ("codex", "codex"), ("agy", "agy"), ("antigravity", "agy"), ("hermes", "hermes"),
+          ("opencode", "opencode"), ("gemini", "gemini"), ("cursor-agent", "cursor"), ("t3", "t3")]
+
+
+def real_acpx():
+    if os.environ.get("ACPX_REAL"):
+        return [os.environ["ACPX_REAL"]]
+    for root in [HOME / ".nvm/versions/node" / v / "lib/node_modules" for v in sorted(os.listdir(HOME / ".nvm/versions/node"), reverse=True)] \
+            if (HOME / ".nvm/versions/node").is_dir() else []:
+        cli = root / "acpx/dist/cli.js"
+        if cli.is_file():
+            node = root.parent.parent / "bin/node"
+            return [str(node), str(cli)]
+    return ["npx", "-y", "acpx@0.22.0"]
+
+
+def proc(pid):
+    try:
+        comm = Path(f"/proc/{pid}/comm").read_text().strip()
+        cmd = Path(f"/proc/{pid}/cmdline").read_bytes().replace(b"\0", b" ").decode(errors="replace").strip()
+        ppid = int(Path(f"/proc/{pid}/stat").read_text().rsplit(")", 1)[1].split()[1])
+        return comm, cmd, ppid
+    except Exception:
+        return None
+
+
+def chain():
+    out, pid = [], os.getppid()
+    while pid > 1 and len(out) < 25:
+        p = proc(pid)
+        if not p:
+            break
+        out.append({"pid": pid, "comm": p[0], "cmd": p[1][:160]})
+        pid = p[2]
+    return out
+
+
+def agent_of_proc(a):
+    """프로세스 하나가 에이전트면 이름. 실행 파일 이름(comm)과 명령 앞 4단어의 파일 이름만 본다(경로 속 글자 오탐 방지)."""
+    argv = a["cmd"].split()
+    words = [a["comm"]] + ([os.path.basename(argv[0])] if argv else [])
+    if argv and os.path.basename(argv[0]).rstrip("0123456789.") in ("python", "node", "npx", "bun", "bunx", "uv", "uvx", "deno", "pnpm", "yarn"):
+        # 해석기로 실행된 경우: 실행된 스크립트 이름과 npx --package= 패키지 이름까지 본다
+        words += [os.path.basename(w) for w in argv[1:3] if not w.startswith("-")]
+        words += [w.split("=", 1)[1].split("/")[-1] for w in argv[1:4] if w.startswith("--package=")]
+    for w in words:
+        w = w.lower()
+        for key, name in AGENTS:
+            if w == key or w.startswith(key + "-") or w.startswith(key + "@") or (key != "t3" and key in w and "acp" in w):
+                return name
+    return None
+
+
+def who(anc):
+    """가장 가까운 에이전트 조상 = 부른 쪽. 환경 변수는 조상에서 물려받은 값일 수 있어 세션 ID 보강에만 쓴다."""
+    env = os.environ
+    for a in anc:
+        if "acpx" in a["cmd"]:          # acpx 자신(감싸기·큐 관리자)은 건너뜀
+            continue
+        name = agent_of_proc(a)
+        if name:
+            sess = env.get("CLAUDE_CODE_SESSION_ID") if name == "claude-code" and env.get("CLAUDE_PID") == str(a["pid"]) else None
+            return {"kind": "agent", "name": name, "session": sess, "via": f"process:{a['pid']}:{a['comm']}"}
+    if sys.stdin.isatty() or env.get("SSH_TTY"):
+        return {"kind": "human", "name": getpass.getuser(), "session": None, "via": "tty"}
+    return {"kind": "script", "name": anc[0]["comm"] if anc else "unknown", "session": None, "via": "process"}
+
+
+REGISTRY = set("pi openclaw codex claude gemini cursor copilot ante antigravity deepseek-harness devin droid fast-agent fx goose "
+               "grok-build iflow junie kilocode kimi kiro mcode mux octomind opencode pool qoder qwen trae zeroclaw".split())
+VALUE_OPTS = {"--agent", "--cwd", "--auth-policy", "--non-interactive-permissions", "--permission-policy", "--policy", "--format",
+              "--model", "--allowed-tools", "--max-turns", "--system-prompt", "--append-system-prompt", "--prompt-retries",
+              "--timeout", "--ttl", "--mcp-config"}
+SUBCMDS = {"prompt", "exec", "cancel", "set-mode", "set", "status", "sessions", "config", "compare", "flow", "help"}
+
+
+def parse(argv):
+    """acpx 인자에서 대상 에이전트·동작·세션 이름·프롬프트를 읽는다(감싸기 기록·세션 짝짓기용)."""
+    o = {"agent": None, "agent_cmd": None, "action": "prompt", "session": None, "cwd": None, "prompt": None}
+    i, rest = 0, []
+    while i < len(argv):
+        a = argv[i]
+        if a in VALUE_OPTS and i + 1 < len(argv):
+            if a == "--agent":
+                o["agent_cmd"] = argv[i + 1]
+            elif a == "--cwd":
+                o["cwd"] = argv[i + 1]
+            i += 2
+            continue
+        if a.startswith("--") and "=" in a and a.split("=", 1)[0] in VALUE_OPTS:
+            k, v = a.split("=", 1)
+            if k == "--agent": o["agent_cmd"] = v
+            if k == "--cwd": o["cwd"] = v
+            i += 1
+            continue
+        if a.startswith("-") and not rest:
+            i += 1
+            continue
+        rest.append(a)
+        i += 1
+    if rest and rest[0] in REGISTRY and not o["agent_cmd"]:
+        o["agent"] = rest.pop(0)
+    if rest and rest[0] in SUBCMDS:
+        o["action"] = rest.pop(0)
+    words, j = [], 0
+    while j < len(rest):
+        if rest[j] in ("-s", "--session") and j + 1 < len(rest):
+            o["session"] = rest[j + 1]; j += 2; continue
+        if rest[j] in ("-f", "--file") and j + 1 < len(rest):
+            j += 2; continue
+        if rest[j].startswith("-"):
+            j += 1; continue
+        words.append(rest[j]); j += 1
+    if o["action"] in ("prompt", "exec"):
+        o["prompt"] = " ".join(words)[:4000] or None
+    elif o["action"] == "sessions" and words[:1] == ["new"]:
+        o["action"] = "sessions-new"
+        if "--name" in rest:
+            k = rest.index("--name"); o["session"] = rest[k + 1] if k + 1 < len(rest) else None
+    if not o["agent"] and not o["agent_cmd"]:
+        o["agent"] = "codex"      # acpx 기본 에이전트
+    return o
+
+
+def matches(rec, target, cwd):
+    """바뀐 세션 파일이 이번 실행의 대상인지: 작업 폴더·세션 이름·에이전트 명령이 모두 맞아야 함."""
+    if os.path.realpath(rec.get("cwd") or "") != os.path.realpath(target["cwd"] or cwd):
+        return False
+    if (rec.get("name") or None) != (target["session"] or None):
+        return False
+    cmd = rec.get("agent_command") or ""
+    if target["agent_cmd"]:
+        return cmd.strip() == target["agent_cmd"].strip()
+    a = target["agent"]
+    return a in cmd or (a == "claude" and "claude-agent-acp" in cmd) or (a == "antigravity" and "agy" in cmd)
+
+
+def reply_of(out):
+    """부른 쪽이 받은 답장(표준 출력). [acpx] 안내 줄은 빼고 앞 4000자."""
+    if not out:
+        return None
+    lines = [l for l in out.splitlines() if not l.startswith("[acpx]")]
+    return "\n".join(lines).strip()[:4000] or None
+
+
+def tokens_of(*texts):
+    for x in texts:
+        m = re.search(r"\[acpx\] tokens:.*?total=(\d+)", x or "")
+        if m:
+            return int(m.group(1))
+    return None
+
+
+def err_of(err):
+    lines = [l for l in (err or "").splitlines() if l.strip() and not l.startswith("[acpx] tokens")]
+    return "\n".join(lines[-5:])[:1000] or None
+
+
+def snapshot():
+    try:
+        return {p.name: p.stat().st_mtime_ns for p in SESS.glob("*.json")}
+    except OSError:
+        return {}
+
+
+def main():
+    argv = sys.argv[1:]
+    started = datetime.now(timezone.utc)
+    before = snapshot()
+    anc = chain()
+    try:
+        caller = who(anc)
+    except Exception:
+        caller = {"kind": "unknown", "name": "unknown", "session": None, "via": "error"}
+    # 답장 저장: 출력이 단말이 아니면(에이전트·스크립트가 받아 가는 경우) 출력을 그대로 넘기면서 앞부분만 복사해 둔다.
+    # 단말이면 사람이 직접 보는 화면이라 건드리지 않는다(세션 턴의 답장은 세션 파일에 따로 남음).
+    caps = {}
+    pipes = {k: not getattr(sys, k).isatty() for k in ("stdout", "stderr")}
+    p = subprocess.Popen(real_acpx() + argv, stdout=subprocess.PIPE if pipes["stdout"] else None,
+                         stderr=subprocess.PIPE if pipes["stderr"] else None)
+    def tee(name, src, dst):
+        buf = bytearray()
+        for chunk in iter(lambda: src.read1(65536), b""):
+            dst.write(chunk); dst.flush()
+            if len(buf) < 65536:
+                buf += chunk[:65536 - len(buf)]
+        caps[name] = buf.decode("utf-8", "replace")
+    threads = [threading.Thread(target=tee, args=(k, getattr(p, k), getattr(sys, k).buffer), daemon=True) for k in pipes if pipes[k]]
+    for th in threads: th.start()
+    for s in (signal.SIGINT, signal.SIGTERM, signal.SIGHUP):
+        signal.signal(s, lambda n, _f: p.send_signal(n))
+    code = p.wait()
+    for th in threads: th.join(timeout=5)
+    if any(a in ("-h", "--help", "-V", "--version") for a in argv):
+        return code
+    try:
+        target = parse(argv)
+        touched = []
+        for f in SESS.glob("*.json"):
+            m = f.stat().st_mtime_ns
+            if before.get(f.name) != m:
+                rec = json.loads(f.read_text())
+                if matches(rec, target, os.getcwd()):   # 동시에 돌던 다른 실행이 바꾼 세션은 제외
+                    touched.append({"record_id": rec.get("acpx_record_id"), "request_id": rec.get("last_request_id"),
+                                    "name": rec.get("name"), "agent_command": rec.get("agent_command"), "cwd": rec.get("cwd")})
+        CALLERS.mkdir(parents=True, exist_ok=True, mode=0o700)
+        line = {"schema": "acpx.caller.v1", "id": str(uuid.uuid4()), "host": socket.gethostname(), "user": getpass.getuser(),
+                "started_at": started.isoformat(), "ended_at": datetime.now(timezone.utc).isoformat(), "exit_code": code,
+                "caller": caller, "ssh_from": (os.environ.get("SSH_CONNECTION") or "").split(" ")[0] or None,
+                "cwd": os.getcwd(), "argv": argv[:40], "ancestry": anc[:8], "target": target, "touched": touched,
+                "reply": reply_of(caps.get("stdout")), "tokens": tokens_of(caps.get("stderr"), caps.get("stdout")),
+                "error": err_of(caps.get("stderr")) if code else None}
+        fn = CALLERS / f"{started.astimezone().strftime('%Y-%m-%d')}.jsonl"
+        fd = os.open(fn, os.O_WRONLY | os.O_CREAT | os.O_APPEND, 0o600)
+        with os.fdopen(fd, "a") as fh:
+            fh.write(json.dumps(line, ensure_ascii=False) + "\n")
+    except Exception as e:  # 기록 실패는 acpx 결과에 영향 주지 않음
+        print(f"[acpx-caller] 기록 실패: {e}", file=sys.stderr)
+    return code
+
+
+if __name__ == "__main__":
+    sys.exit(main())

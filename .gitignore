@@ -1,0 +1,22 @@
+.env
+__pycache__/
+
+# 작업 중 생긴 기록·임시 파일
+*.log
+.t.json
+# --- Gitea 올리기 전 보완(2026-11-17): 비밀값·백업·기록 제외
+.env.*
+!.env.example
+keys.env*
+*.cred
+*.key
+*.pem
+*.pass
+*.token
+tailscaled.state
+backups/
+*.bak
+*.bak-*
+*.dump
+node_modules/
+.tmp/

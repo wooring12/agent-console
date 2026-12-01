@@ -1,0 +1,26 @@
+<!doctype html>
+<html lang="ko">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Agent Console</title>
+<link rel="stylesheet" href="static/style.css">
+</head>
+<body>
+<header class="topbar">
+  <div class="brand"><span class="logo">AC</span><span class="brand-name">Agent Console</span><span class="brand-sub">LiteLLM 수집 데이터</span></div>
+  <div class="top-right">
+    <a class="toplink" href="/ui/" target="_blank" rel="noopener">LiteLLM 관리 화면</a>
+    <span id="me" class="me"></span>
+  </div>
+</header>
+<div class="shell">
+  <nav class="sidebar" id="nav"></nav>
+  <main class="content" id="view"></main>
+</div>
+<div id="drawer" class="drawer hidden"><div class="drawer-mask"></div><aside class="drawer-panel"></aside></div>
+<div id="modal" class="modal hidden"><div class="modal-mask"></div><div class="modal-panel"></div></div>
+<div id="toast" class="toast hidden"></div>
+<script src="static/app.js?v=20261127c" defer></script>
+</body>
+</html>
